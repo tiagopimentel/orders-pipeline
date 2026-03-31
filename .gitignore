@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Project runtime outputs (not tracked in git)
+data/*.db
+output/
+logs/
+
+# Environment secrets
+.env
+
+# Docker
+postgres_data/
+
+# macOS
+.DS_Store
+
+# JVM / Spark
+derby.log
+metastore_db/
+spark-warehouse/

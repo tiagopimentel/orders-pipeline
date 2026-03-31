@@ -1,0 +1,161 @@
+# ============================================================================
+# Orders Pipeline — Docker Compose
+# ============================================================================
+# Services:
+#   postgres       — Airflow metadata database
+#   airflow-init   — one-shot DB migration + admin user creation
+#   airflow-webserver
+#   airflow-scheduler
+#
+# Access Airflow UI at http://localhost:8080
+# Credentials: admin / admin
+#
+# Shared volumes:
+#   ./dags    → /opt/airflow/dags        (DAG files)
+#   ./src     → /opt/airflow/src         (processing modules)
+#   ./config  → /opt/airflow/config      (settings)
+#   ./data    → /opt/airflow/data        (SQLite source DB)
+#   ./output  → /opt/airflow/output      (pipeline output)
+# ============================================================================
+
+version: '3.8'
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: "zTrx0eeVNMV46c8bHxzOIwcGBVxc0lRXjV9wXOPz6Mk="
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
+    PYTHONPATH: /opt/airflow
+    # Pipeline-specific overrides (optional)
+    PIPELINE_LOOKBACK_DAYS: "7"
+    SPARK_SHUFFLE_PARTITIONS: "4"
+    SPARK_DRIVER_MEMORY: "2g"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./src:/opt/airflow/src
+    - ./config:/opt/airflow/config
+    - ./scripts:/opt/airflow/scripts
+    - ./tests:/opt/airflow/tests
+    - ./conftest.py:/opt/airflow/conftest.py
+    - ./data:/opt/airflow/data
+    - ./output:/opt/airflow/output
+    - ./logs:/opt/airflow/logs
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  # --------------------------------------------------------------------------
+  # PostgreSQL — Airflow metadata store
+  # --------------------------------------------------------------------------
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  # --------------------------------------------------------------------------
+  # Airflow init — runs once to:
+  #   1. Migrate Airflow metadata DB
+  #   2. Create admin user
+  #   3. Seed the source SQLite database (orders_raw) with sample data
+  #      so the DAG always finds data when it first runs.
+  #
+  # NOTE: entrypoint is overridden to /bin/bash to bypass the Airflow
+  # entrypoint script, which intercepts `command:` and would cause exit 126.
+  # This is the approach recommended by the official Airflow documentation.
+  # --------------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -e
+        echo ">>> [1/4] Migrating Airflow metadata DB..."
+        airflow db migrate
+
+        echo ">>> [2/4] Creating admin user..."
+        airflow users create \
+          --username admin \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@example.com \
+          --password admin 2>/dev/null \
+          || echo "Admin user already exists, skipping."
+
+        echo ">>> [3/4] Creating output directories and setting permissions..."
+        mkdir -p \
+          /opt/airflow/data \
+          /opt/airflow/output/staging \
+          /opt/airflow/output/processed \
+          /opt/airflow/output/metrics \
+          /opt/airflow/logs
+        chmod -R 777 /opt/airflow/data /opt/airflow/output /opt/airflow/logs 2>/dev/null || true
+
+        echo ">>> [4/4] Seeding source database (orders_raw)..."
+        python /opt/airflow/scripts/init_db.py
+
+        echo ">>> Initialization complete!"
+    environment:
+      <<: *airflow-env
+    restart: "no"
+
+  # --------------------------------------------------------------------------
+  # Airflow Webserver
+  # --------------------------------------------------------------------------
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # --------------------------------------------------------------------------
+  # Airflow Scheduler
+  # --------------------------------------------------------------------------
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  postgres_data:
